@@ -1,5 +1,7 @@
 from pathlib import Path
 import sqlite3
+import math
+from datetime import date
 import pandas as pd
 import streamlit as st
 import altair as alt
@@ -51,6 +53,7 @@ REVIEW_DB_PATH = Path(__file__).resolve().parent / 'material_reviews.db'
 
 def initialize_review_db():
     with sqlite3.connect(REVIEW_DB_PATH) as conn:
+        conn.execute('BEGIN IMMEDIATE')
         conn.execute('''CREATE TABLE IF NOT EXISTS material_reviews (
             item_no TEXT NOT NULL,
             action_type TEXT NOT NULL,
@@ -58,29 +61,211 @@ def initialize_review_db():
             notes TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             issue_signature TEXT NOT NULL DEFAULT '',
+            follow_up_date TEXT,
             PRIMARY KEY (item_no, action_type)
         )''')
         columns = {row[1] for row in conn.execute('PRAGMA table_info(material_reviews)')}
         if 'issue_signature' not in columns:
             conn.execute("ALTER TABLE material_reviews ADD COLUMN issue_signature TEXT NOT NULL DEFAULT ''")
+        if 'follow_up_date' not in columns:
+            conn.execute('ALTER TABLE material_reviews ADD COLUMN follow_up_date TEXT')
 
 
 def load_review(item_no, action_type):
     with sqlite3.connect(REVIEW_DB_PATH) as conn:
         return conn.execute(
-            'SELECT status, notes, issue_signature FROM material_reviews WHERE item_no=? AND action_type=?',
+            'SELECT status, notes, issue_signature, follow_up_date FROM material_reviews WHERE item_no=? AND action_type=?',
             (item_no, action_type)
         ).fetchone()
 
 
-def save_review(item_no, action_type, status, notes, issue_signature):
+def save_review(item_no, action_type, status, notes, issue_signature, follow_up_date=None):
     with sqlite3.connect(REVIEW_DB_PATH) as conn:
-        conn.execute('''INSERT INTO material_reviews (item_no, action_type, status, notes, issue_signature)
-            VALUES (?, ?, ?, ?, ?)
+        conn.execute('''INSERT INTO material_reviews (item_no, action_type, status, notes, issue_signature, follow_up_date)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(item_no, action_type) DO UPDATE SET
                 status=excluded.status, notes=excluded.notes, issue_signature=excluded.issue_signature,
-                updated_at=CURRENT_TIMESTAMP''',
-            (item_no, action_type, status, notes, issue_signature))
+                follow_up_date=excluded.follow_up_date, updated_at=CURRENT_TIMESTAMP''',
+            (item_no, action_type, status, notes, issue_signature,
+             follow_up_date.isoformat() if follow_up_date else None))
+
+
+
+# Review thresholds affect queue routing only, never ERP planning calculations.
+# Crossing from no risk to positive risk always triggers review; existing risk
+# must worsen by at least one unit AND ten percent of the last saved review.
+REOPEN_MIN_UNITS = 1.0
+REOPEN_RELATIVE = 0.10
+REVIEW_EPSILON = 1e-8
+REVIEW_STATUSES = ['Needs review', 'Waiting on PO', 'Waiting on supplier', 'Resolved']
+
+
+def review_number(value):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def materially_worse(before, after):
+    if before is None or after is None:
+        return False
+    if before <= REVIEW_EPSILON:
+        return after > REVIEW_EPSILON
+    return after - before + REVIEW_EPSILON >= max(REOPEN_MIN_UNITS, abs(before) * REOPEN_RELATIVE)
+
+
+def inventory_review_risk(signature, area):
+    # Read the original nine-column signature without rewriting existing reviews.
+    fields = signature.split('|', 8)
+    if len(fields) != 9 or fields[7] not in ('True', 'False'):
+        raise ValueError('Unrecognized inventory review signature')
+    stock, demand, reorder, po, mo, held, released = map(review_number, fields[:7])
+    if stock is None or demand is None:
+        raise ValueError('Missing stock or reservations')
+    reconciled = fields[7] == 'True'
+    # The legacy signature has 9 fields, including the final recommendation.
+    return stock, demand, reorder, po, mo, held, released, reconciled, fields[8]
+
+def inventory_metrics(stock, demand, reorder, orders, area):
+    net = stock - demand
+    shortage = max(0.0, -net)
+    reorder_gap = max(0.0, reorder - net) if reorder is not None and reorder > 0 else 0.0
+    required = max(shortage, reorder_gap) if area == 'Purchasing' else shortage
+    uncovered = max(0.0, required - orders) if orders is not None else None
+    return shortage, reorder_gap, uncovered
+
+
+def inventory_reopen_reason(old_signature, new_signature, area, bat_available):
+    old = inventory_review_risk(old_signature, area)
+    new = inventory_review_risk(new_signature, area)
+    os, od, orp, opo, omo, oh, oreleased, orec, _ = old
+    ns, nd, nrp, npo, nmo, nh, nreleased, nrec, _ = new
+    old_order, new_order = (opo, npo) if area == 'Purchasing' else (omo, nmo)
+    order_label = 'PO' if area == 'Purchasing' else 'MO'
+    if old_order is not None and new_order is None:
+        return f'{order_label} quantity is now missing'
+    if orp is not None and orp > 0 and nrp is None:
+        return 'Reorder point is now missing'
+    if orec and not nrec and bat_available:
+        return 'BAT/Jeeves reconciliation was lost'
+    # Compare like-for-like raw Jeeves quantities if BAT is not imported or usable.
+    # If BAT becomes reconciled, compare newly verified usable stock against the
+    # previous usable risk so hidden shortages are not suppressed.
+    old_stock = oreleased if orec and nrec and oreleased is not None else os
+    new_stock = nreleased if nrec and nreleased is not None else ns
+    old_metrics = inventory_metrics(old_stock, od, orp, old_order, area)
+    new_metrics = inventory_metrics(new_stock, nd, nrp, new_order, area)
+    for before, after, label in zip(old_metrics, new_metrics,
+                                    ('Customer shortage', 'Reorder gap', f'Uncovered {order_label} requirement')):
+        if materially_worse(before, after):
+            return f'{label} increased ({before:g} → {after:g})'
+    # A missing order quantity becoming known and inadequate is actionable.
+    if old_order is None and new_order is not None and new_metrics[2] > REVIEW_EPSILON:
+        return f'{order_label} coverage is now known to be insufficient'
+    # Stock-build MOs do not have an order-coverage formula in the original
+    # planning logic. A previously recorded MO disappearing is still material.
+    if (area == 'Manufacturing' and new_metrics[1] > REVIEW_EPSILON
+            and old_order is not None and old_order > REVIEW_EPSILON
+            and new_order is not None and new_order <= REVIEW_EPSILON):
+        return 'Existing replenishment MO is no longer recorded'
+    return ''
+
+
+EXPIRY_SEVERITY = {'Over 90 days': 0, 'Within 90 days': 1, 'Within 60 days': 2,
+                   'Within 30 days': 3, 'Expired': 4, 'Unknown — review': 5}
+SHIPDOWN_SEVERITY = {'Not applicable (chemical)': 0, 'Over 90 days': 0,
+                     'Within 90 days': 1, 'Within 60 days': 2, 'Within 30 days': 3,
+                     'Ship-down today': 4, 'Past ship-down': 5,
+                     'Unknown — verify expiration': 6}
+
+
+def expiry_review_risk(signature, area):
+    # Legacy lot strings include colons inside timestamps. Split only the
+    # fixed leading/trailing fields rather than the timestamp itself.
+    result = {}
+    if not signature:
+        raise ValueError('No saved lot conditions')
+    for token in signature.split('|'):
+        lot, quantity, classification, tail = token.split(':', 3)
+        expiry_date, expiry_status, shipdown_status, corrected = tail.rsplit(':', 3)
+        qty = review_number(quantity)
+        if qty is None or expiry_status not in EXPIRY_SEVERITY or shipdown_status not in SHIPDOWN_SEVERITY:
+            raise ValueError('Unrecognized expiration review signature')
+        exp_rank = EXPIRY_SEVERITY[expiry_status]
+        ship_rank = SHIPDOWN_SEVERITY[shipdown_status]
+        risky = (ship_rank > 0 or exp_rank == 5) if area.endswith('Finished Good') else exp_rank > 0
+        if not risky:
+            continue
+        parsed_date = pd.to_datetime(expiry_date, errors='coerce')
+        normalized_date = parsed_date.date().isoformat() if pd.notna(parsed_date) else None
+        entry = result.setdefault(lot, {'qty': 0.0, 'expiry': 0, 'shipdown': 0,
+                                        'date': None, 'hold': False, 'corrected': False})
+        entry['qty'] += qty
+        entry['expiry'] = max(entry['expiry'], exp_rank)
+        entry['shipdown'] = max(entry['shipdown'], ship_rank)
+        if normalized_date and (entry['date'] is None or normalized_date < entry['date']):
+            entry['date'] = normalized_date
+        entry['hold'] |= classification != 'Released'
+        entry['corrected'] |= corrected == 'True'
+    return result
+
+
+def expiry_reopen_reason(old_signature, new_signature, area):
+    previous = expiry_review_risk(old_signature, area)
+    current = expiry_review_risk(new_signature, area)
+    for lot, risk in current.items():
+        if lot not in previous:
+            return f'New expiration/ship-down risk on lot {lot}'
+        old = previous[lot]
+        if risk['expiry'] > old['expiry'] or risk['shipdown'] > old['shipdown']:
+            return f'Lot {lot} entered a more urgent expiration/ship-down window'
+        if risk['date'] and old['date'] and risk['date'] < old['date']:
+            return f'Lot {lot} has an earlier expiration date'
+        if risk['hold'] and not old['hold']:
+            return f'At-risk lot {lot} is no longer released'
+        if risk['corrected'] and not old['corrected']:
+            return f'Lot {lot} now requires date validation'
+        if materially_worse(old['qty'], risk['qty']):
+            return f'At-risk quantity increased for lot {lot}'
+    return ''
+
+
+def review_due_date(previous):
+    if previous and previous[3]:
+        try:
+            return date.fromisoformat(previous[3])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def route_review(previous, signature, area, bat_available=True, today=None):
+    if not previous:
+        return 'Needs review', 'Needs Attention', False, 'New / not yet reviewed'
+    status = previous[0] if previous[0] in REVIEW_STATUSES else 'Needs review'
+    reason = ''
+    if status != 'Needs review':
+        if not previous[2]:
+            reason = 'Older review has no comparison baseline — verify once'
+        elif previous[2] != signature:
+            try:
+                reason = (expiry_reopen_reason(previous[2], signature, area)
+                          if area.startswith('Expiration — ')
+                          else inventory_reopen_reason(previous[2], signature, area, bat_available))
+            except (ValueError, TypeError, IndexError, OverflowError):
+                reason = 'Saved conditions cannot be safely compared — verify once'
+        follow_up = review_due_date(previous)
+        if follow_up and follow_up <= (today or date.today()):
+            reason = (reason + '; ' if reason else '') + 'Follow-up due'
+        elif previous[3] and follow_up is None:
+            reason = (reason + '; ' if reason else '') + 'Invalid saved follow-up date'
+    if reason:
+        return 'Needs review', 'Needs Attention', status == 'Resolved', reason
+    group = ('Resolved' if status == 'Resolved' else
+             'In Progress' if status in ('Waiting on PO', 'Waiting on supplier') else 'Needs Attention')
+    return status, group, False, ''
 
 
 def read_excel(source):
@@ -443,19 +628,14 @@ if inventory_file is not None:
                 ]:
                     for _, record in source_df.iterrows():
                         item_no = str(record['Item No.'])
-                        # Capture relevant current conditions to detect a changed issue after resolution.
+                        # Retain the legacy signature for backward-compatible risk comparisons.
                         signature_cols = ['Inventory balance', 'RsrvQty', 'OrdPoint',
                                           'OrdQtyPO', 'OrdQtyMO', 'BAT_Held', 'BAT_Released',
                                           'BAT Reconciled', action_col]
                         signature = '|'.join(str(record.get(col, '')) for col in signature_cols)
                         previous = load_review(item_no, action_type)
-                        saved_status = previous[0] if previous else 'Needs review'
-                        changed = bool(previous and saved_status == 'Resolved' and
-                                       previous[2] != signature)
-                        effective_status = 'Needs review' if changed else saved_status
-                        group = ('Resolved' if effective_status == 'Resolved' else
-                                 'In Progress' if effective_status in ['Waiting on PO', 'Waiting on supplier'] else
-                                 'Needs Attention')
+                        effective_status, group, changed, reason = route_review(
+                            previous, signature, action_type, bat_available=bat is not None)
                         action_frames.append({
                             'Item No.': item_no,
                             'Item description': record['Item description'],
@@ -464,6 +644,8 @@ if inventory_file is not None:
                             'Current recommendation': record[action_col],
                             'Queue': group,
                             'Changed since resolved': changed,
+                            'Review reason': reason,
+                            'Follow-up date': previous[3] if previous and previous[3] else '',
                             '_signature': signature,
                         })
                 # One review per part number for expiration risk, with lot-level detail.
@@ -480,8 +662,7 @@ if inventory_file is not None:
                         all_lots = expiry_actions[expiry_actions['Item No.'].eq(item_no)]
                         category = lots['Inventory Category'].iloc[0]
                         area = 'Expiration — ' + category
-                        # Signature includes all lots, statuses, balances, and dates.
-                        # It changes if a lot expires, a lot is added, or stock changes.
+                        # Retain the legacy lot signature; compare risk rather than byte equality.
                         signature = '|'.join(sorted(
                             f"{r['Batch/Lot No.']}:{r['Batch/Lot balance']}:"
                             f"{r['Lot Classification']}:{r['Expiration date']}:"
@@ -489,13 +670,8 @@ if inventory_file is not None:
                             for _, r in all_lots.iterrows()
                         ))
                         previous = load_review(str(item_no), area)
-                        saved_status = previous[0] if previous else 'Needs review'
-                        changed = bool(previous and saved_status == 'Resolved'
-                                       and previous[2] != signature)
-                        effective_status = 'Needs review' if changed else saved_status
-                        group = ('Resolved' if effective_status == 'Resolved' else
-                                 'In Progress' if effective_status in
-                                 ['Waiting on PO', 'Waiting on supplier'] else 'Needs Attention')
+                        effective_status, group, changed, reason = route_review(
+                            previous, signature, area)
                         risky_qty = lots['Batch/Lot balance'].sum()
                         healthy = all_lots[
                             all_lots['Lot Classification'].eq('Released')
@@ -526,6 +702,8 @@ if inventory_file is not None:
                             'Current recommendation': recommendation,
                             'Queue': group,
                             'Changed since resolved': changed,
+                            'Review reason': reason,
+                            'Follow-up date': previous[3] if previous and previous[3] else '',
                             '_signature': signature,
                         })
                 if not action_frames:
@@ -603,6 +781,7 @@ if inventory_file is not None:
                                 else:
                                     show_table(subset, ['Item No.', 'Item description', 'Area',
                                                         'Review status', 'Current recommendation',
+                                                        'Follow-up date', 'Review reason',
                                                         'Changed since resolved'])
                         st.subheader('📝 Review an action item')
                         st.caption('Select a queue below, then choose the material to update.')
@@ -619,23 +798,30 @@ if inventory_file is not None:
                             selected = options[selection]
                             item_no, action_type = selected['Item No.'], selected['Area']
                             previous = load_review(item_no, action_type)
-                            statuses = ['Needs review', 'Waiting on PO', 'Waiting on supplier', 'Resolved']
+                            statuses = REVIEW_STATUSES
                             initial_status = selected['Review status']
-                            if selected['Changed since resolved']:
-                                st.warning('Inventory or order information changed since this item was resolved. Review again.')
-                            with st.form(key=f'review_form_{action_type}_{item_no}'):
+                            if selected['Review reason'] and previous:
+                                st.warning(selected['Review reason'])
+                            with st.form(key=f'review_form_{action_type}_{item_no}_{initial_status}_{selected["Review reason"]}'):
                                 status = st.selectbox('Review status', statuses,
                                                       index=statuses.index(initial_status))
                                 notes = st.text_area('Review notes', value=previous[1] if previous else '',
                                                      placeholder='What did you check? What needs to happen next?')
+                                follow_up = st.date_input('Follow-up date (optional)',
+                                                          value=review_due_date(previous),
+                                                          min_value=date(1900, 1, 1),
+                                                          max_value=date(2100, 12, 31),
+                                                          help='Clear the date if no follow-up is needed. Due reviews return to Needs Attention.')
                                 submitted = st.form_submit_button('Save review')
                             if submitted:
-                                save_review(item_no, action_type, status, notes, selected['_signature'])
+                                save_review(item_no, action_type, status, notes, selected['_signature'], follow_up)
                                 st.success(f'Saved review for {item_no} ({action_type}).')
                                 st.rerun()
-                        st.caption('Only currently flagged items appear in these queues. Expiration items are grouped by part number; inspect lot-level details in the Inventory Expiration Monitor. A resolved item is shown '
-                                   'for re-review when its tracked inventory/order values change. '
-                                   'Review statuses are saved in material_reviews.db.')
+                        st.caption('Only currently flagged items appear in these queues. Expiration items are grouped by part number; inspect lot-level details in the Inventory Expiration Monitor. '
+                                   'Saved reviews and notes persist across uploads. Resolved and waiting items return to Needs Attention '
+                                   'when risk materially worsens or a follow-up is due. '
+                                   'New risks reopen immediately; existing quantity risks must increase by at least 1 unit and 10% since the last saved review. '
+                                   'Missing or filtered-out items are not automatically marked resolved. Reviews are saved in material_reviews.db.')
             except sqlite3.Error as exc:
                 st.error(f'Could not access local review database: {exc}')
 
